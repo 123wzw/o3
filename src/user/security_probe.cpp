@@ -2,6 +2,7 @@
 #include "bpf_wrapper.h"
 #include "yara_engine.h"
 #include "logger.h"
+#include "xdp_manager.h"
 #include "events.h"
 #include <arpa/inet.h>
 #include <sstream>
@@ -21,7 +22,8 @@ static void signal_handler(int sig) {
 
 SecurityProbe::SecurityProbe()
     : logger_(std::make_unique<Logger>()),
-      bpf_wrapper_(std::make_unique<BPFWrapper>()) {
+      bpf_wrapper_(std::make_unique<BPFWrapper>()),
+      xdp_manager_(std::make_unique<XDPManager>()) {
 }
 
 SecurityProbe::~SecurityProbe() {
@@ -69,6 +71,19 @@ bool SecurityProbe::init(const Config& config) {
     }
     logger_->info("BPF programs attached");
 
+    if (!config_.xdp_interface.empty()) {
+        logger_->info("Initializing XDP filter on interface: " + config_.xdp_interface);
+        if (!xdp_manager_->init(config_.xdp_interface)) {
+            logger_->error("Failed to initialize XDP manager");
+            return false;
+        }
+        if (!xdp_manager_->attach()) {
+            logger_->error("Failed to attach XDP program");
+            return false;
+        }
+        logger_->info("XDP filter attached successfully");
+    }
+
     size_t yara_count = std::max(size_t(2), num_threads / 2);
     logger_->info("Creating " + std::to_string(yara_count) + " YARA workers");
 
@@ -114,6 +129,29 @@ bool SecurityProbe::init(const Config& config) {
                                 w_ptr->probe->logger_->alert(alert);
                             }
                             w_ptr->probe->block_process(task.pid);
+
+                            if (task.event_type == EVENT_TYPE_CONNECT &&
+                                w_ptr->probe->config_.auto_xdp_block &&
+                                w_ptr->probe->xdp_manager_->is_enabled()) {
+                                std::string data_str(task.data);
+                                size_t colon_pos = data_str.find(':');
+                                if (colon_pos != std::string::npos) {
+                                    std::string ip_str = data_str.substr(0, colon_pos);
+                                    uint16_t port = static_cast<uint16_t>(
+                                        std::stoul(data_str.substr(colon_pos + 1)));
+
+                                    uint32_t ip = 0;
+                                    if (inet_pton(AF_INET, ip_str.c_str(), &ip) == 1) {
+                                        ip = ntohl(ip);
+                                        w_ptr->probe->add_xdp_drop(ip, port, 6);
+                                        w_ptr->probe->add_xdp_drop(ip, port, 17);
+                                        std::string xdp_alert = "XDP DROP ADDED: " +
+                                            ip_str + ":" + std::to_string(port) +
+                                            " (TCP+UDP)";
+                                        w_ptr->probe->logger_->warn(xdp_alert);
+                                    }
+                                }
+                            }
                         }
                     }
                 } else {
@@ -321,6 +359,15 @@ void SecurityProbe::monitor_thread() {
            << "kern_conn=" << stats_.kernel_connect_count.load(std::memory_order_relaxed) << " "
            << "kern_drop=" << stats_.kernel_dropped.load(std::memory_order_relaxed) << " "
            << "rb_drop=" << stats_.kernel_ringbuf_dropped.load(std::memory_order_relaxed);
+
+        if (xdp_manager_ && xdp_manager_->is_enabled()) {
+            xdp_stats xstats = {};
+            xdp_manager_->get_stats(xstats);
+            ss << " xdp_rx=" << xstats.rx_count
+               << " xdp_drop=" << xstats.drop_count
+               << " xdp_pass=" << xstats.pass_count;
+        }
+
         logger_->info(ss.str());
 
         last_processed = cur_proc;
@@ -362,6 +409,29 @@ void SecurityProbe::stop() {
         return;
     }
     logger_->info("Stopping security probe...");
+
+    if (xdp_manager_ && xdp_manager_->is_enabled()) {
+        logger_->info("Detaching XDP filter...");
+        xdp_manager_->detach();
+    }
+}
+
+void SecurityProbe::add_xdp_drop(uint32_t ip, uint16_t port, uint8_t protocol) {
+    if (xdp_manager_) {
+        xdp_manager_->add_drop_entry(ip, port, protocol);
+    }
+}
+
+void SecurityProbe::remove_xdp_drop(uint32_t ip, uint16_t port, uint8_t protocol) {
+    if (xdp_manager_) {
+        xdp_manager_->remove_drop_entry(ip, port, protocol);
+    }
+}
+
+void SecurityProbe::clear_xdp_drop_list() {
+    if (xdp_manager_) {
+        xdp_manager_->clear_drop_list();
+    }
 }
 
 int main(int argc, char** argv) {
@@ -391,6 +461,56 @@ int main(int argc, char** argv) {
             config.filter_private_ip = true;
         } else if (arg == "--backoff" && i + 1 < argc) {
             config.backoff_threshold = std::stoul(argv[++i]);
+        } else if (arg == "--xdp-iface" && i + 1 < argc) {
+            config.xdp_interface = argv[++i];
+        } else if (arg == "--no-auto-xdp") {
+            config.auto_xdp_block = false;
+        } else if (arg == "--xdp-add" && i + 1 < argc) {
+            std::string ip_port = argv[++i];
+            size_t colon = ip_port.find(':');
+            if (colon != std::string::npos) {
+                std::string ip_str = ip_port.substr(0, colon);
+                uint16_t port = static_cast<uint16_t>(std::stoul(ip_port.substr(colon + 1)));
+                uint32_t ip = 0;
+                if (inet_pton(AF_INET, ip_str.c_str(), &ip) == 1) {
+                    ip = ntohl(ip);
+                    XDPManager tmp;
+                    if (tmp.init(config.xdp_interface)) {
+                        tmp.attach();
+                        tmp.add_drop_entry(ip, port, 6);
+                        tmp.add_drop_entry(ip, port, 17);
+                        std::cout << "Added XDP drop: " << ip_port << std::endl;
+                    }
+                }
+            }
+            return 0;
+        } else if (arg == "--xdp-del" && i + 1 < argc) {
+            std::string ip_port = argv[++i];
+            size_t colon = ip_port.find(':');
+            if (colon != std::string::npos) {
+                std::string ip_str = ip_port.substr(0, colon);
+                uint16_t port = static_cast<uint16_t>(std::stoul(ip_port.substr(colon + 1)));
+                uint32_t ip = 0;
+                if (inet_pton(AF_INET, ip_str.c_str(), &ip) == 1) {
+                    ip = ntohl(ip);
+                    XDPManager tmp;
+                    if (tmp.init(config.xdp_interface)) {
+                        tmp.attach();
+                        tmp.remove_drop_entry(ip, port, 6);
+                        tmp.remove_drop_entry(ip, port, 17);
+                        std::cout << "Removed XDP drop: " << ip_port << std::endl;
+                    }
+                }
+            }
+            return 0;
+        } else if (arg == "--xdp-clear") {
+            XDPManager tmp;
+            if (tmp.init(config.xdp_interface)) {
+                tmp.attach();
+                tmp.clear_drop_list();
+                std::cout << "XDP drop list cleared" << std::endl;
+            }
+            return 0;
         } else if (arg == "--help") {
             std::cout << "Usage: " << argv[0] << " [options]\n"
                       << "Options:\n"
@@ -404,6 +524,11 @@ int main(int argc, char** argv) {
                       << "  --no-filter-loopback  Don't filter loopback\n"
                       << "  --filter-private      Filter private IPs\n"
                       << "  --backoff <pct>       Backpressure threshold\n"
+                      << "  --xdp-iface <name>    XDP interface (e.g. eth0)\n"
+                      << "  --no-auto-xdp         Disable auto XDP block on match\n"
+                      << "  --xdp-add <ip:port>   Add IP:port to XDP drop list\n"
+                      << "  --xdp-del <ip:port>   Remove IP:port from XDP drop list\n"
+                      << "  --xdp-clear           Clear XDP drop list\n"
                       << "  --help                Show help\n";
             return 0;
         }

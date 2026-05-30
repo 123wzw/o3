@@ -6,6 +6,9 @@
 #define EVENT_TYPE_EXECVE  1
 #define EVENT_TYPE_CONNECT 2
 #define EVENT_TYPE_STATS   3
+#define EVENT_TYPE_XDP     4
+
+#define XDP_DROP_LIST_MAX  65536
 
 #define TASK_COMM_LEN 16
 #define MAX_PATH_LEN  128
@@ -65,6 +68,29 @@ struct filter_config {
 
 struct bloom_filter {
     __u8 bits[BLOOM_BITS / 8];
+};
+
+struct network_tuple {
+    __u32 ip;
+    __u16 port;
+    __u8  protocol;
+    __u8  reserved;
+};
+
+struct xdp_stats_event {
+    struct event_base base;
+    __u64 xdp_rx_count;
+    __u64 xdp_drop_count;
+    __u64 xdp_pass_count;
+    __u64 xdp_tx_count;
+    __u64 xdp_redirect_count;
+};
+
+struct xdp_drop_entry {
+    __u64 add_timestamp;
+    __u64 hit_count;
+    __u8  active;
+    __u8  reserved[7];
 };
 
 #endif

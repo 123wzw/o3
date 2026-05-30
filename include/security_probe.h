@@ -16,6 +16,7 @@
 class Logger;
 class YaraEngine;
 class BPFWrapper;
+class XDPManager;
 
 struct alignas(64) PerformanceStats {
     std::atomic<uint64_t> events_received{0};
@@ -46,6 +47,7 @@ public:
     struct Config {
         std::string rules_path = "./rules";
         std::string log_file = "";
+        std::string xdp_interface = "";
         size_t worker_threads = 0;
         size_t queue_capacity = 131072;
         size_t batch_size = 256;
@@ -55,6 +57,7 @@ public:
         bool filter_loopback = true;
         bool filter_private_ip = false;
         uint32_t backoff_threshold = 80;
+        bool auto_xdp_block = true;
     };
 
     bool init(const Config& config);
@@ -70,11 +73,15 @@ private:
     void process_stats_event(const stats_event* event);
     void block_process(uint32_t pid);
     void monitor_thread();
+    void add_xdp_drop(uint32_t ip, uint16_t port, uint8_t protocol);
+    void remove_xdp_drop(uint32_t ip, uint16_t port, uint8_t protocol);
+    void clear_xdp_drop_list();
 
     Config config_;
     std::unique_ptr<Logger> logger_;
     std::vector<std::unique_ptr<YaraEngine>> yara_engines_;
     std::unique_ptr<BPFWrapper> bpf_wrapper_;
+    std::unique_ptr<XDPManager> xdp_manager_;
     std::unique_ptr<MPSCQueue<EventSlot>> event_queue_;
 
     std::atomic<bool> running_{false};
